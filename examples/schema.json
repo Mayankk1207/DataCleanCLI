@@ -1,0 +1,1 @@
+{"keys":["employee_id"],"numeric":["salary","age","experience"],"categorical":["city"],"ranges":{"age":[0,120]}}

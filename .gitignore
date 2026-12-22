@@ -1,0 +1,15 @@
+.venv/
+.env
+*.joblib
+__pycache__/
+*.egg-info/
+build/
+*_run/
+.pytest_cache/
+.ruff_cache/
+
+.aws/
+.agents/
+.codex/
+*:Zone.Identifier
+dirty_employees.csv

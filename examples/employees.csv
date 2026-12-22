@@ -1,0 +1,8 @@
+employee_id,city,age,salary,experience
+001, Delhi ,23,35000,1
+001, Delhi ,23,35000,1
+002,Delhi,28,,5
+003,Mumbai,34,65000,10
+004,,25,42000,3
+005,Delhi,38,80000,15
+006,Mumbai,31,58000,7
