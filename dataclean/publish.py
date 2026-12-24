@@ -1,8 +1,11 @@
 import ctypes
+import errno
 import html
 import json
 import os
+import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -12,11 +15,43 @@ import joblib
 from .engine import check, load
 
 
+def move_windows_drive(src, dst):
+    # WSL's 9p mounts can reject RENAME_NOREPLACE. Directory.Move also
+    # refuses existing destinations and keeps the staged run together.
+    paths = [
+        subprocess.check_output(["wslpath", "-w", str(p.absolute())], encoding="utf8").rstrip("\n")
+        for p in (src, dst)
+    ]
+    if not all(len(p) >= 3 and p[1:3] == ":\\" for p in paths):
+        raise OSError("Expected Windows drive paths")
+    subprocess.run(
+        [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "$ErrorActionPreference = 'Stop'; "
+            "$paths = ConvertFrom-Json -InputObject ([Console]::In.ReadToEnd()); "
+            "[System.IO.Directory]::Move($paths[0], $paths[1])",
+        ],
+        input=json.dumps(paths).encode("ascii"),
+        check=True,
+        capture_output=True,
+    )
+
+
 def move(src, dst):
     if sys.platform.startswith("linux"):
         fn = ctypes.CDLL(None, use_errno=True).renameat2
         if fn(-100, os.fsencode(src), -100, os.fsencode(dst), 1):
-            raise OSError(ctypes.get_errno(), "Cannot publish to destination")
+            code = ctypes.get_errno()
+            if code in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS) and (
+                "microsoft" in platform.release().lower()
+            ):
+                try:
+                    return move_windows_drive(src, dst)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise OSError(
+                        f"Cannot save to {dst}. Try --out-dir with a new folder under {Path.home()}"
+                    ) from exc
+            raise OSError(code, os.strerror(code), dst)
     elif os.name == "nt":
         os.rename(src, dst)
     elif sys.platform == "darwin":
@@ -63,6 +98,9 @@ def publish(dst, ext, df, scores, plan, audit, pipe):
         joblib.dump(pipe, stage / "preprocessing_pipeline.joblib", compress=3)
         rows = ""
         for c, b in audit["before"]["columns"].items():
+            if c not in audit["after"]["columns"]:
+                rows += f'<tr><td>{html.escape(c)}</td><td colspan="5">Removed</td></tr>'
+                continue
             a = audit["after"]["columns"][c]
             rows += (
                 f"<tr><td>{html.escape(c)}</td>"

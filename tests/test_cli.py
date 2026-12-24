@@ -129,6 +129,11 @@ def test_http(data, monkeypatch):
                 },
             )
         assert req.url.path == "/api/v1/chat/completions"
+        body = json.loads(req.content)
+        schema = body["response_format"]["json_schema"]["schema"]
+        ids = schema["$defs"]["Selection"]["properties"]["id"]["enum"]
+        assert ids == json.loads(body["messages"][1]["content"])["allowed"]
+        assert "c1" not in ids
         assert b"Delhi" not in req.content
         return httpx.Response(
             200, json={"choices": [{"message": {"content": '{"selections":[]}'}}]}
@@ -156,3 +161,80 @@ def test_invalid(data, body):
     data.write_text(body)
     with pytest.raises(ValueError):
         call("clean d.csv --auto")
+
+
+def test_dropna_rows(data):
+    data.write_text("id,city,x\n1,,2\n2,Delhi,NaN\n3,,\n4,NA,4\n")
+    call("dropna d.csv --columns city --dry-run --save-plan plan.json")
+    assert not Path("d_run").exists()
+    call("apply d.csv --plan plan.json")
+    assert load(Path("d_run/cleaned.csv"))[0]["id"].to_list() == ["2", "4"]
+    call("dropna d.csv --out-dir complete")
+    assert load(Path("complete/cleaned.csv"))[0]["id"].to_list() == ["4"]
+
+
+def test_dropna_threshold(data):
+    data.write_text("id,city,x\n1,,2\n2,Delhi,NaN\n")
+    call("dropna d.csv --threshold 50 --protect x")
+    assert load(Path("d_run/cleaned.csv"))[0].columns == ["id", "x"]
+    assert "Removed" in Path("d_run/data_quality_report.html").read_text()
+    data.write_text("id,city,x\n1,Delhi,2\n")
+    call("transform d.csv --trusted-pipeline d_run/preprocessing_pipeline.joblib --out-dir new")
+    assert load(Path("new/cleaned.csv"))[0].columns == ["id", "x"]
+
+
+def test_dropna_parquet(data):
+    pl.DataFrame({"x": [1.0, None, float("nan")]}).write_parquet("p.parquet")
+    call("dropna p.parquet")
+    assert pl.read_parquet("p_run/cleaned.parquet")["x"].to_list() == [1.0]
+
+
+@pytest.mark.parametrize("flags", ["--threshold 0", "--threshold 101", "--columns absent",
+                                   "--threshold 50", "--columns city"])
+def test_dropna_invalid(data, flags):
+    data.write_text("city,x\n,1\n,\n")
+    with pytest.raises(ValueError):
+        call("dropna d.csv " + flags)
+    assert not Path("d_run").exists()
+
+
+def test_dropna_declined(data, monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _: "n")
+    with pytest.raises(SystemExit):
+        call("dropna d.csv")
+    assert not Path("d_run").exists()
+
+
+def test_ai_missing_rows(data, monkeypatch):
+    replies = iter(["c1", "dropna"])
+
+    def request(payload):
+        assert "dropna" in payload["allowed"]
+        assert payload["dropna_columns"] == ["c1", "c2"]
+        return json.dumps({"selections": [{"id": next(replies), "reason": "test"}]})
+
+    monkeypatch.setattr(ai, "request", request)
+    call("clean d.csv --ai --save-plan plan.json")
+    assert load(Path("d_run/cleaned.csv"))[0].height == 3
+    call("apply d.csv --plan plan.json --out-dir rerun")
+    assert Path("rerun/cleaned.csv").read_bytes() == Path("d_run/cleaned.csv").read_bytes()
+
+
+def test_ai_inferred_fill(data, monkeypatch):
+    def request(payload):
+        assert "dropna" not in payload["allowed"]
+        assert "median:c2" in payload["allowed"]
+        return '{"selections":[{"id":"median:c2","reason":"test"}]}'
+
+    monkeypatch.setattr(ai, "request", request)
+    call("clean d.csv --ai --keep-rows --dry-run --save-plan plan.json")
+    call("apply d.csv --plan plan.json")
+    result = load(Path("d_run/cleaned.csv"))[0]
+    assert result.height == 5 and result["x"].null_count() == 0
+
+
+def test_empty_ai_menu(data, monkeypatch):
+    monkeypatch.setattr(ai, "request", lambda _: pytest.fail("Unexpected API call"))
+    data.write_text("id,name\n1,\n2,Test\n")
+    call("clean d.csv --ai --keep-rows")
+    assert not Path("d_run").exists()

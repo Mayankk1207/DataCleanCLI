@@ -10,7 +10,7 @@ from rich.console import Console
 from rich.table import Table
 
 from . import ai
-from .engine import Pipeline, Schema, check, features, load, pl, profile
+from .engine import DropMissing, Pipeline, Schema, check, features, load, missing_mask, pl, profile
 from .publish import publish
 
 console = Console(markup=False, highlight=False)
@@ -29,6 +29,14 @@ def parser():
     )
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor").add_argument("--ai", action="store_true")
+    drop = sub.add_parser("dropna", help="Remove rows or columns with missing values")
+    drop.add_argument("path", type=Path)
+    drop.add_argument("--columns", nargs="+", help="Only check these columns")
+    drop.add_argument("--threshold", type=float, help="Drop columns at or above this missing percentage (0 < percent <= 100)")
+    drop.add_argument("--protect", action="append", default=[])
+    drop.add_argument("--out-dir", type=Path)
+    drop.add_argument("--save-plan", type=Path)
+    drop.add_argument("--dry-run", action="store_true")
     for cmd in ["analyze", "clean", "impute", "pca", "apply", "transform"]:
         q = sub.add_parser(cmd)
         q.add_argument("path", type=Path)
@@ -91,6 +99,51 @@ def display(p):
     console.print(table)
 
 
+def save_run(a, result, scores, plan, audit, pipe):
+    dst = a.out_dir or a.path.with_name(a.path.stem + "_run")
+    if a.out_dir is None and getattr(a, "interactive", False):
+        from .session import choose_destination
+
+        dst = choose_destination(console, dst)
+    publish(dst, a.path.suffix.lower(), result, scores, plan, audit, pipe)
+    print("Saved", dst)
+
+
+def drop_missing(a, df, digest, before, old):
+    replay = a.command == "apply"
+    columns = old["columns"] if replay else a.columns
+    threshold = old["threshold"] if replay else a.threshold
+    protected = set(a.protect)
+    if replay:
+        protected.update(old["protect"])
+        check(not a.keep_rows or threshold is not None, "--keep-rows blocks dropping rows")
+    check(threshold is None or 0 < threshold <= 100, "Threshold must be > 0 and <= 100")
+    cols = columns if columns is not None else [c for c in df.columns if c not in protected]
+    check(
+        protected <= set(df.columns) and cols and len(set(cols)) == len(cols)
+        and set(cols) <= set(df.columns) - protected,
+        "Choose existing, unique, unprotected columns",
+    )
+    pipe = DropMissing(cols, threshold)
+    result, _, counts = pipe.run(df)
+    plan = dict(version=1, command="dropna", sha256=digest, schema={},
+                columns=cols, protect=sorted(protected), threshold=threshold, changes=counts)
+    if replay:
+        check(counts == old["changes"], "Plan counts changed")
+    print("Preview", json.dumps(counts), "Rows remaining", result.height,
+          "Columns remaining", result.width)
+    if not replay and a.save_plan:
+        with a.save_plan.open("x", encoding="utf8") as f:
+            json.dump(plan, f, indent=2)
+    if a.dry_run or result.shape == df.shape:
+        print("No dataset written")
+        return
+    confirm("Apply this preview and save a new run?")
+    audit = dict(before=before, after=profile(result, Schema(), include_nan=True),
+                 changes=counts, source_sha256=digest)
+    save_run(a, result, None, plan, audit, pipe)
+
+
 def run(a):
     if a.command == "doctor":
         if a.ai:
@@ -114,14 +167,16 @@ def run(a):
         if getattr(a, "schema", None)
         else Schema()
     )
-    before = profile(df, schema)
+    dropping = (old["command"] if replay else a.command) == "dropna"
+    before = profile(df, schema, include_nan=dropping)
     if getattr(a, "json", False):
         print(json.dumps(before))
         return
     display(before)
     if a.command == "analyze":
         return
-    dst = a.out_dir or a.path.with_name(a.path.stem + "_run")
+    if dropping:
+        return drop_missing(a, df, digest, before, old)
     if a.command == "transform":
         confirm(
             "Loading a joblib file can run code. Only continue with your own trusted file. Transform and publish?"
@@ -129,9 +184,11 @@ def run(a):
         pipe = joblib.load(a.trusted_pipeline)
         result, scores, counts = pipe.run(df, False)
         plan = dict(source=digest, transform_only=True)
-        audit = dict(before=before, after=profile(result, schema), changes=counts)
-        publish(dst, a.path.suffix.lower(), result, scores, plan, audit, pipe)
-        print("Saved", dst)
+        if isinstance(pipe, DropMissing):
+            before = profile(df, schema, include_nan=True)
+        after = profile(result, schema, include_nan=isinstance(pipe, DropMissing))
+        audit = dict(before=before, after=after, changes=counts)
+        save_run(a, result, scores, plan, audit, pipe)
         return
     if replay:
         for name in [
@@ -178,6 +235,9 @@ def run(a):
         and len(set(cols)) == len(cols),
         "Check protected and feature columns",
     )
+    if a.ai and cmd == "clean" and not a.schema and not a.columns and not a.method:
+        # Record inferred features so saved plans can be applied offline.
+        schema.numeric = cols
     ops = {}
     if cmd == "clean" and before["duplicates"] and not a.keep_rows:
         ops["deduplicate"] = None
@@ -202,10 +262,23 @@ def run(a):
             choices = ["mode"]
         for m in choices:
             ops[f"{m}:c{i}"] = c
+    drop_cols = []
+    if a.ai and cmd == "clean" and not a.keep_rows and not a.method and not (
+        a.components or a.variance
+    ):
+        drop_cols = [
+            c for c in (a.columns or df.columns)
+            if c not in protected and missing_mask(df[c]).any()
+        ]
+        if drop_cols:
+            ops["dropna"] = None
     allowed = list(ops)
     attempts = 0
     if a.ai:
-        print("Local column guide", ascii(dict(enumerate(df.columns))))
+        if not allowed:
+            print("No eligible operations. No AI request sent. No dataset written")
+            return
+        print("Local column guide", ascii({f"c{i}": c for i, c in enumerate(df.columns)}))
         payload = dict(
             allowed=allowed,
             instruction=a.instruction,
@@ -214,6 +287,10 @@ def run(a):
                 for i, (c, v) in enumerate(before["columns"].items())
             },
         )
+        if "dropna" in ops:
+            payload["dropna_columns"] = [
+                f"c{i}" for i, c in enumerate(df.columns) if c in drop_cols
+            ]
         print(json.dumps(payload, indent=2))
         confirm(
             "Send this summary and instruction to OpenRouter? API charges may apply"
@@ -237,12 +314,13 @@ def run(a):
             if a.ai:
                 response = ai.Response.model_validate_json(ai.request(payload))
                 selected = [x.id for x in response.selections]
-                for x in response.selections:
-                    print(ascii(x.id), ascii(x.reason))
             check(
                 set(selected) <= set(ops) and len(set(selected)) == len(selected),
                 "Unknown or repeated operation",
             )
+            if "dropna" in selected:
+                check(selected == ["dropna"], "Select dropna alone")
+                break
             chosen = {k: v for k, v in ops.items() if k in selected}
             fills = [
                 v
@@ -269,8 +347,21 @@ def run(a):
         except ValueError:
             if not a.ai or attempts >= 2:
                 raise
-            payload["error"] = "invalid_selection_or_simulation"
+            payload["error"] = (
+                "Invalid selection or simulation. Copy exact IDs from allowed, once each. "
+                "Use dropna alone or omit it. Return empty selections if unsure."
+            )
             print("Retrying once from the original snapshot")
+    if a.ai:
+        for x in response.selections:
+            print(ascii(x.id), ascii(x.reason))
+        if selected == ["dropna"]:
+            print("Remove rows missing any of", ascii(drop_cols))
+            options = argparse.Namespace(**vars(a))
+            options.columns = drop_cols
+            options.threshold = None
+            options.protect = sorted(protected)
+            return drop_missing(options, df, digest, profile(df, schema, include_nan=True), old)
     plan = dict(
         version=1,
         command=cmd,
@@ -341,29 +432,23 @@ def run(a):
         if a.ai
         else None,
     )
-    publish(dst, a.path.suffix.lower(), result, scores, plan, audit, pipe)
-    print("Saved", dst)
+    save_run(a, result, scores, plan, audit, pipe)
 
 
 def main():
+    if len(sys.argv) == 1 and sys.stdin.isatty():
+        from .session import session
+
+        session(console, execute, methods)
+    else:
+        execute(sys.argv[1:])
+
+
+def execute(args, *, interactive=False):
     try:
-        args = sys.argv[1:]
-        if not args and sys.stdin.isatty():
-            path = input("CSV or Parquet path: ").strip('"')
-            mode = input("Mode [offline/auto/manual/ai/impute/pca]: ") or "offline"
-            args = (
-                [mode, path]
-                if mode in ["impute", "pca"]
-                else ["clean", path, "--" + mode]
-            )
-            if mode == "ai":
-                args += ["--instruction", input("Cleaning instructions: ")]
-            if mode == "impute":
-                m = input("mean/median/mode/knn/constant: ")
-                args += ["--method", m]
-                if m == "constant":
-                    args += ["--value", input("Fill value: ")]
-        run(parser().parse_args(args))
+        options = parser().parse_args(args)
+        options.interactive = interactive
+        run(options)
     except KeyboardInterrupt:
         raise SystemExit(130)
     except EOFError:

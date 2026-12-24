@@ -11,7 +11,7 @@ py -m venv .venv
 .\.venv\Scripts\dataclean.exe clean examples/employees.csv --schema examples/schema.json --variance 0.95 --out-dir demo
 ```
 
-Type y after reviewing the preview. Open demo/data_quality_report.html. The example keeps six rows, fills salary with 58000 and city with Delhi, and retains about 98.6% variance in PC1. Run the executable without arguments for the guided menu. The commands below assume an activated environment. On Windows you can substitute the full executable path above for dataclean.
+Type y after reviewing the preview. Open demo/data_quality_report.html. The example keeps six rows, fills salary with 58000 and city with Delhi, and retains about 98.6% variance in PC1. Run the executable without arguments for an interactive session. The commands below assume an activated environment. On Windows you can substitute the full executable path above for dataclean.
 
 ## Linux and macOS
 
@@ -22,6 +22,38 @@ python -m pip install ".[test]"
 dataclean --help
 python -m pytest -q
 ```
+
+## Interactive session
+
+Run `dataclean` in a terminal. Press Enter or type `/open` to browse for a CSV or Parquet file. You can also paste a path, including one with spaces. WSL uses the Windows picker via PowerShell and wslpath. Other desktops use Python's Tkinter when available.
+
+```text
+› /open examples/employees.csv
+› /analyze
+› /clean --dry-run
+› /clean --out-dir reviewed
+› /exit
+```
+
+Each command reads the selected source again. Use `/open` to switch to a saved result or another file. Choose a fresh output directory for each save. Use `/help` for all modes. The `/auto` shortcut saves trimmed data without confirmation.
+
+### Choosing a save location
+
+When an interactive command is ready to save, press Enter for the displayed location, type `/browse` to select a parent folder, or enter a path. An existing folder gets a new `<input>_run` subfolder. A new path names the run folder itself. WSL accepts Windows paths like `C:\Users\Mayank\Downloads`. Type `/cancel` to skip saving. Existing runs are preserved, and the prompt suggests a numbered name if needed.
+
+Pass `--out-dir` to skip the location prompt. One-shot commands keep their existing behavior.
+
+## Removing missing data
+
+| Interactive command | Effect |
+| --- | --- |
+| `/dropna` | Remove rows missing any value. |
+| `/dropna --columns city department` | Remove a row if either field is missing. |
+| `/dropna --threshold 50` | Remove columns with at least 50% missing values. |
+
+Use a percentage greater than 0 and up to 100. With a threshold, `--columns` limits the columns eligible for removal. `--protect` excludes a column from checks. This command counts nulls, empty CSV fields, floating-point NaN and the text `NaN` (ignoring case and surrounding spaces) as missing. Literal `NA` stays unchanged.
+
+Review the preview and confirm to save a new run. The source stays unchanged. A trusted pipeline fitted with a threshold removes the same columns on future inputs. For a one-shot preview, run `dataclean dropna examples/employees.csv --dry-run`.
 
 ## Recipes
 
@@ -54,6 +86,8 @@ $env:OPENROUTER_API_KEY = Read-Host -MaskInput "OpenRouter key"
 dataclean doctor --ai
 dataclean clean examples/employees.csv --schema examples/schema.json --ai --keep-rows --instruction "Prefer median for c3" --out-dir assisted
 ```
+
+In a session, use `/ai --keep-rows` to review fills without deleting records. The CLI infers numeric features for AI cleaning when no schema is supplied. Use the local column guide to refer to fields, e.g. "Fill c4 with the median." For row removal, use `/ai` and request "Drop rows with missing values." The agent can select `dropna` as a standalone operation. Review the affected fields and remaining row count before saving. Use `/dropna --dry-run` for a local preview without an API call.
 
 Review the outbound summary. c0 is the first column. Instructions go to the provider along with numeric counts and opaque IDs. Keep sensitive details out of instructions. Up to two paid generation calls for a cleaning request. Use flags for hard constraints. A provider failure stops the run.
 

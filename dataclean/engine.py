@@ -57,7 +57,44 @@ def numeric(s):
         return None
 
 
-def profile(df, schema):
+def missing_mask(s):
+    mask = s.is_null()
+    if s.dtype.is_float():
+        return mask | s.is_nan()
+    if s.dtype == pl.String:
+        return mask | (s.str.strip_chars().str.to_lowercase() == "nan")
+    return mask
+
+
+class DropMissing:
+    def __init__(self, columns, threshold):
+        self.cols = columns
+        self.threshold = threshold
+
+    def run(self, df, fit=True):
+        if fit:
+            self.schema = df.schema
+        check(df.schema == self.schema, "Input schema differs from training data")
+        if self.threshold is None:
+            mask = pl.repeat(False, df.height, eager=True)
+            for c in self.cols:
+                mask = mask | missing_mask(df[c])
+            result = df.filter(~mask)
+            counts = {"rows_removed": df.height - result.height}
+        else:
+            if fit:
+                self.dropped = [
+                    c for c in self.cols
+                    if df.height and 100 * missing_mask(df[c]).sum() >= self.threshold * df.height
+                ]
+            check(len(self.dropped) < df.width, "Would remove every column")
+            result = df.drop(self.dropped)
+            counts = {"columns_removed": len(self.dropped), "names": self.dropped}
+        check(result.height, "No rows would remain")
+        return result, None, counts
+
+
+def profile(df, schema, *, include_nan=False):
     names = schema.keys + schema.numeric + schema.categorical + list(schema.ranges)
     check(set(names) <= set(df.columns), "Unknown schema column")
     check(
@@ -69,6 +106,8 @@ def profile(df, schema):
         s = df[c]
         x = numeric(s)
         info = dict(missing=s.null_count(), numeric=x is not None, trim=0, outliers=0)
+        if include_nan:
+            info["missing"] = missing_mask(s).sum()
         if s.dtype == pl.String:
             values = set(s.drop_nulls())
             info["trim"] = sum(
